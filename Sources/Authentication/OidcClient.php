@@ -111,7 +111,7 @@ class OidcClient
 
 		// The issuer has to agree with where we looked, or we are being told
 		// about somebody else's endpoints.
-		if (rtrim($document['issuer'] ?? '', '/') !== rtrim($this->provider->issuer, '/')) {
+		if (($document['issuer'] ?? null) !== $this->provider->issuer) {
 			$this->error = 'discovery issuer ' . ($document['issuer'] ?? '(none)') . ' does not match ' . $this->provider->issuer;
 
 			return $cached;
@@ -137,7 +137,7 @@ class OidcClient
 	{
 		$document = $this->discover();
 
-		if (empty($document['authorization_endpoint'])) {
+		if (($document['issuer'] ?? null) !== $this->provider->issuer || !self::isHttpsEndpoint($document['authorization_endpoint'] ?? null) || !self::isHttpsEndpoint($this->provider->redirectUri())) {
 			return null;
 		}
 
@@ -152,6 +152,9 @@ class OidcClient
 			'verifier' => $verifier,
 			'return_to' => $return_to,
 			'created' => time(),
+			'force_login' => $force_login,
+			'issuer' => $this->provider->issuer,
+			'client_id' => $this->provider->client_id,
 		];
 
 		$query = [
@@ -195,30 +198,49 @@ class OidcClient
 	{
 		$document = $this->discover();
 
-		if (empty($document['token_endpoint'])) {
-			$this->error = 'no token endpoint';
+		if (
+			($document['issuer'] ?? null) !== $this->provider->issuer
+			|| ($state['issuer'] ?? null) !== $this->provider->issuer
+			|| ($state['client_id'] ?? null) !== $this->provider->client_id
+			|| !self::isHttpsEndpoint($document['token_endpoint'] ?? null)
+			|| !self::isHttpsEndpoint($this->provider->redirectUri())
+		) {
+			$this->error = 'invalid token endpoint or provider configuration changed';
 
 			return null;
 		}
 
-		$body = $this->fetch(
-			$document['token_endpoint'],
-			[
-				'grant_type' => 'authorization_code',
-				'code' => $code,
-				'redirect_uri' => $this->provider->redirectUri(),
-				'code_verifier' => $state['verifier'] ?? '',
-				// Sent as well as the Basic header, because providers differ on
-				// which they accept and sending both is harmless.
-				'client_id' => $this->provider->client_id,
-				'client_secret' => $this->provider->client_secret,
-			],
-			[
-				'Authorization: Basic ' . base64_encode(
-					rawurlencode($this->provider->client_id) . ':' . rawurlencode($this->provider->client_secret),
-				),
-			],
-		);
+		$data = [
+			'grant_type' => 'authorization_code',
+			'code' => $code,
+			'redirect_uri' => $this->provider->redirectUri(),
+			'code_verifier' => $state['verifier'] ?? '',
+		];
+		$headers = [];
+
+		// OAuth 2.0 requires a single client authentication method per request.
+		$methods = $document['token_endpoint_auth_methods_supported'] ?? ['client_secret_basic'];
+
+		if (!\is_array($methods)) {
+			$this->error = 'invalid token endpoint authentication metadata';
+
+			return null;
+		}
+
+		if (\in_array('client_secret_basic', $methods, true)) {
+			$headers[] = 'Authorization: Basic ' . base64_encode(
+				urlencode($this->provider->client_id) . ':' . urlencode($this->provider->client_secret),
+			);
+		} elseif (\in_array('client_secret_post', $methods, true)) {
+			$data['client_id'] = $this->provider->client_id;
+			$data['client_secret'] = $this->provider->client_secret;
+		} else {
+			$this->error = 'no supported token endpoint authentication method';
+
+			return null;
+		}
+
+		$body = $this->fetch($document['token_endpoint'], $data, $headers);
 
 		if ($body === null) {
 			return null;
@@ -226,7 +248,7 @@ class OidcClient
 
 		$token = Utils::jsonDecode($body, true);
 
-		if (!\is_array($token) || empty($token['id_token'])) {
+		if (!\is_array($token) || !\is_string($token['id_token'] ?? null) || $token['id_token'] === '') {
 			$this->error = 'token endpoint returned no id_token';
 
 			return null;
@@ -257,9 +279,12 @@ class OidcClient
 
 			// The sub has to be the same person we just authenticated.
 			if (\is_array($userinfo) && ($userinfo['sub'] ?? '') === $claims['sub']) {
-				$claims += $userinfo;
+				$claims += array_intersect_key($userinfo, array_flip(['email', 'email_verified', 'name', 'preferred_username']));
 			}
 		}
+
+		// A verified email must be represented by the JSON boolean true.
+		$claims['email_verified'] = ($claims['email_verified'] ?? false) === true;
 
 		return $claims;
 	}
@@ -307,9 +332,22 @@ class OidcClient
 			return null;
 		}
 
-		$claims = Utils::jsonDecode(self::base64UrlDecode($parts[1]), true);
+		foreach ($parts as $part) {
+			if (!preg_match('~^[A-Za-z0-9_-]+$~D', $part) || self::base64UrlEncode(self::base64UrlDecode($part)) !== $part) {
+				return null;
+			}
+		}
 
-		return \is_array($claims) && !empty($claims['sub']) ? $claims : null;
+		$header = json_decode(self::base64UrlDecode($parts[0]), true);
+		$claims = json_decode(self::base64UrlDecode($parts[1]), true);
+
+		// SMF does not negotiate unsigned ID tokens. This is a format check,
+		// not signature verification; the token still relies on verified TLS.
+		if (!\is_array($header) || !\is_string($header['alg'] ?? null) || $header['alg'] === '' || $header['alg'] === 'none' || isset($header['crit'])) {
+			return null;
+		}
+
+		return \is_array($claims) && \is_string($claims['sub'] ?? null) && $claims['sub'] !== '' ? $claims : null;
 	}
 
 	/******************
@@ -325,41 +363,82 @@ class OidcClient
 	 */
 	protected function claimsAreAcceptable(array $claims, array $state): bool
 	{
-		if (rtrim($claims['iss'] ?? '', '/') !== rtrim($this->provider->issuer, '/')) {
-			$this->error = 'id_token issuer ' . ($claims['iss'] ?? '(none)') . ' is not ' . $this->provider->issuer;
+		$now = time();
+		$skew = 60;
+
+		if (($claims['iss'] ?? null) !== $this->provider->issuer) {
+			$this->error = 'id_token issuer does not match the configured issuer';
 
 			return false;
 		}
 
-		// aud is either our client ID or a list containing it.
-		$audience = (array) ($claims['aud'] ?? []);
+		if (!\is_string($claims['sub'] ?? null) || $claims['sub'] === '' || \strlen($claims['sub']) > 255) {
+			$this->error = 'id_token subject is invalid';
 
-		if (!\in_array($this->provider->client_id, $audience, true)) {
+			return false;
+		}
+
+		$audience = $claims['aud'] ?? null;
+		$audience = \is_string($audience) ? [$audience] : $audience;
+
+		if (!\is_array($audience) || !array_is_list($audience) || !\in_array($this->provider->client_id, $audience, true)) {
 			$this->error = 'id_token was not issued for this client';
 
 			return false;
 		}
 
-		// When more than one audience is named the provider must say which one
-		// it was really for, and it has to be us.
-		if (\count($audience) > 1 && ($claims['azp'] ?? $this->provider->client_id) !== $this->provider->client_id) {
-			$this->error = 'id_token authorized party is somebody else';
+		foreach ($audience as $entry) {
+			if (!\is_string($entry) || $entry === '') {
+				$this->error = 'id_token audience is invalid';
+
+				return false;
+			}
+		}
+
+		if ((\count($audience) > 1 || array_key_exists('azp', $claims)) && ($claims['azp'] ?? null) !== $this->provider->client_id) {
+			$this->error = 'id_token authorized party is missing or does not match this client';
 
 			return false;
 		}
 
-		if (!isset($claims['exp']) || (int) $claims['exp'] < time() - 60) {
-			$this->error = 'id_token has expired';
+		if (!\is_int($claims['exp'] ?? null) || $claims['exp'] <= $now - $skew) {
+			$this->error = 'id_token expiration is invalid or expired';
 
 			return false;
 		}
 
-		// Ties this token to the request we started, so one obtained elsewhere
-		// cannot be replayed into this session.
-		if (($claims['nonce'] ?? '') !== ($state['nonce'] ?? '')) {
+		if (!\is_int($claims['iat'] ?? null) || $claims['iat'] <= 0 || $claims['iat'] > $now + $skew || $claims['iat'] >= $claims['exp']) {
+			$this->error = 'id_token issue time is invalid';
+
+			return false;
+		}
+
+		if (array_key_exists('nbf', $claims) && (!\is_int($claims['nbf']) || $claims['nbf'] > $now + $skew)) {
+			$this->error = 'id_token is not yet valid';
+
+			return false;
+		}
+
+		if (!\is_string($state['nonce'] ?? null) || $state['nonce'] === '' || !\is_string($claims['nonce'] ?? null) || !hash_equals($state['nonce'], $claims['nonce'])) {
 			$this->error = 'id_token nonce does not match the one we sent';
 
 			return false;
+		}
+
+		// max_age=0 requires fresh authentication, not just a newly issued token.
+		if (!empty($state['force_login']) || !empty($state['reauth_for'])) {
+			$auth_time = $claims['auth_time'] ?? null;
+			$created = $state['created'] ?? null;
+
+			if (
+				!\is_int($auth_time) || !\is_int($created) || $created <= 0
+				|| $auth_time < $created - $skew || $auth_time > $now + $skew
+				|| $auth_time > $claims['iat'] + $skew
+			) {
+				$this->error = 'id_token does not prove fresh authentication';
+
+				return false;
+			}
 		}
 
 		return true;
@@ -389,7 +468,7 @@ class OidcClient
 
 		$parsed = Url::create($url, true);
 
-		if (($parsed->scheme ?? '') !== 'https' && !$this->allowsInsecure($parsed)) {
+		if (!self::isHttpsEndpoint($url)) {
 			$this->error = 'refusing to talk to ' . $url . ' without https';
 
 			return null;
@@ -443,17 +522,22 @@ class OidcClient
 	}
 
 	/**
-	 * Whether this provider may be reached over plain http.
-	 *
-	 * Only ever true for a host that is already allowed to be private, which in
-	 * practice means a provider on the same machine or network as the forum.
-	 *
-	 * @param \SMF\Url $url The URL in question.
-	 * @return bool Whether to allow it.
+	 * Only HTTPS endpoints without embedded credentials or fragments are allowed.
 	 */
-	protected function allowsInsecure(Url $url): bool
+	protected static function isHttpsEndpoint(mixed $url): bool
 	{
-		return !empty($this->provider->settings['allow_private_host']) && !$this->resolvesGlobally($url);
+		if (!\is_string($url) || preg_match('~[\x00-\x20\x7f\\\\]~', $url)) {
+			return false;
+		}
+
+		$parts = parse_url($url);
+
+		return \is_array($parts)
+			&& ($parts['scheme'] ?? '') === 'https'
+			&& !empty($parts['host'])
+			&& !array_key_exists('user', $parts)
+			&& !array_key_exists('pass', $parts)
+			&& !array_key_exists('fragment', $parts);
 	}
 
 	/**
