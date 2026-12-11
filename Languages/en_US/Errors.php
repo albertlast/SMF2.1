@@ -365,6 +365,7 @@ $txt['profile_error_name_taken'] = 'The selected username/display name has alrea
 $txt['profile_error_name_too_long'] = 'The selected name is too long. It should be no greater than 60 characters in length';
 $txt['profile_error_no_email'] = 'The email field was left blank';
 $txt['profile_error_bad_email'] = 'You have not entered a valid email address';
+$txt['passwordless_registration_failed'] = 'Your account could not be created with that sign-in method. Please try registering again with a new credential or password.';
 $txt['profile_error_email_taken'] = 'Another user is already registered with that email address';
 $txt['profile_error_no_password'] = 'You did not enter your password';
 $txt['profile_error_bad_new_password'] = 'The new passwords you entered do not match';
