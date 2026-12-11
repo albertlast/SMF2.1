@@ -176,7 +176,7 @@ class Provider
 		$values = [
 			$this->type,
 			$this->title,
-			rtrim($this->issuer, '/'),
+			$this->issuer,
 			$this->client_id,
 			$this->client_secret,
 			$this->scopes,
@@ -214,7 +214,7 @@ class Provider
 			[
 				'type' => $this->type,
 				'title' => $this->title,
-				'issuer' => rtrim($this->issuer, '/'),
+				'issuer' => $this->issuer,
 				'client_id' => $this->client_id,
 				'client_secret' => $this->client_secret,
 				'scopes' => $this->scopes,
