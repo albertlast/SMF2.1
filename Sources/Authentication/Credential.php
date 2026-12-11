@@ -82,6 +82,91 @@ class Credential
 	}
 
 	/**
+	 * Creates a passwordless member and attaches every verified credential
+	 * before committing. The caller must not have an open transaction.
+	 *
+	 * @param array $columns The member insert column definitions.
+	 * @param array $values The member insert values.
+	 * @param array $credentials Verified credentials prepared by the caller.
+	 * @return ?int The committed member ID, or null on failure.
+	 */
+	public static function registerMember(array $columns, array $values, array $credentials): ?int
+	{
+		if ($credentials === [] || ($values['passwd'] ?? null) !== '') {
+			return null;
+		}
+
+		foreach ($credentials as $credential) {
+			if (
+				!\is_array($credential)
+				|| !\is_string($credential['type'] ?? null) || $credential['type'] === ''
+				|| !\is_int($credential['provider'] ?? null) || $credential['provider'] < 0
+				|| !\is_string($credential['identifier'] ?? null) || $credential['identifier'] === ''
+				|| !\is_string($credential['title'] ?? null)
+				|| !\is_string($credential['secret_data'] ?? null)
+			) {
+				return null;
+			}
+		}
+
+		if (!Db::$db->transaction('begin')) {
+			return null;
+		}
+
+		$committed = false;
+
+		try {
+			$member_id = Db::$db->insert(
+				'',
+				'{db_prefix}members',
+				$columns,
+				[$values],
+				['id_member'],
+				Db::INSERT_RETURN_MODE_SINGLE,
+			);
+
+			if (!\is_int($member_id) || $member_id <= 0) {
+				return null;
+			}
+
+			foreach ($credentials as $credential) {
+				// INSERT IGNORE can silently skip a conflicting credential.
+				// Confirm the stored row, including its owner and identifier.
+				self::add(
+					$member_id,
+					$credential['type'],
+					$credential['provider'],
+					$credential['identifier'],
+					$credential['title'],
+					$credential['secret_data'],
+				);
+
+				$stored = self::find($credential['type'], $credential['provider'], $credential['identifier']);
+
+				if (
+					$stored === null || (int) $stored['id_member'] !== $member_id
+					|| $stored['identifier'] !== $credential['identifier']
+					|| $stored['secret_data'] !== $credential['secret_data']
+				) {
+					return null;
+				}
+			}
+
+			if (!Db::$db->transaction('commit')) {
+				return null;
+			}
+
+			$committed = true;
+
+			return $member_id;
+		} finally {
+			if (!$committed) {
+				Db::$db->transaction('rollback');
+			}
+		}
+	}
+
+	/**
 	 * Finds the member who signs in with this credential.
 	 *
 	 * @param string $type One of this class's TYPE_ constants.

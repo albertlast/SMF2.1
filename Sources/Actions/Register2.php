@@ -16,6 +16,7 @@ declare(strict_types=1);
 namespace SMF\Actions;
 
 use SMF\Authentication\Credential;
+use SMF\Authentication\Provider;
 use SMF\Config;
 use SMF\Cookie;
 use SMF\Db\DatabaseApi as Db;
@@ -255,6 +256,39 @@ class Register2 extends Register
 		$identity = AuthExternal::pendingIdentity();
 		$passkey = Passkey::pendingSignUp();
 		$passwordless = $identity !== null || $passkey !== null;
+		$credentials = [];
+
+		if ($identity !== null) {
+			$provider = Provider::load((int) $identity['provider']);
+
+			if ($provider === null || !$provider->enabled || !$provider->isUsable() || empty($provider->settings['allow_registration'])) {
+				unset($_SESSION['authext_pending']);
+				$this->errors[] = Lang::getTxt('passwordless_registration_failed', file: 'Errors');
+			} else {
+				$credentials[] = [
+					'type' => Credential::TYPE_OIDC,
+					'provider' => $provider->id,
+					'identifier' => (string) $identity['subject'],
+					'title' => $provider->title . ' (' . (string) (($identity['email'] ?? '') ?: $identity['subject']) . ')',
+					'secret_data' => '',
+				];
+			}
+		}
+
+		if ($passkey !== null) {
+			if (!Passkey::isSignUpAllowed()) {
+				unset($_SESSION['webauthn_signup']);
+				$this->errors[] = Lang::getTxt('passwordless_registration_failed', file: 'Errors');
+			} else {
+				$credentials[] = [
+					'type' => Credential::TYPE_WEBAUTHN,
+					'provider' => 0,
+					'identifier' => (string) $passkey['identifier'],
+					'title' => Lang::getTxt('passkey_default_title', file: 'Profile'),
+					'secret_data' => (string) $passkey['secret_data'],
+				];
+			}
+		}
 
 		// Set the options needed for registration.
 		$reg_options = [
@@ -264,6 +298,7 @@ class Register2 extends Register
 			'password' => $passwordless || empty($_POST['passwrd1']) ? '' : $_POST['passwrd1'],
 			'password_check' => $passwordless || empty($_POST['passwrd2']) ? '' : $_POST['passwrd2'],
 			'passwordless' => $passwordless,
+			'passwordless_credentials' => $credentials,
 			'check_reserved_name' => true,
 			'check_password_strength' => true,
 			'check_email_ban' => true,
@@ -401,38 +436,6 @@ class Register2 extends Register
 
 		/* @var int $member_id */
 
-		/*
-		 * Did an identity provider send them here to sign up? Attach it now, so
-		 * the next time they arrive they are recognised rather than asked to
-		 * register all over again. The account went through the ordinary sign up
-		 * rules to get here, which is the whole point of sending them this way.
-		 */
-		if ($identity !== null) {
-			Credential::add(
-				$member_id,
-				Credential::TYPE_OIDC,
-				(int) $identity['provider'],
-				(string) $identity['subject'],
-				(string) ($identity['title'] ?? '') . ' (' . (string) (($identity['email'] ?? '') ?: $identity['subject']) . ')',
-			);
-		}
-
-		/*
-		 * Or did they make a passkey on the way through? It has been waiting in
-		 * the session since the ceremony, because until this moment there was no
-		 * account for it to belong to.
-		 */
-		if ($passkey !== null) {
-			Credential::add(
-				$member_id,
-				Credential::TYPE_WEBAUTHN,
-				0,
-				(string) $passkey['identifier'],
-				Lang::getTxt('passkey_default_title', file: 'Profile'),
-				(string) $passkey['secret_data'],
-			);
-		}
-
 		unset($_SESSION['authext_pending'], $_SESSION['webauthn_signup']);
 
 		// Do our spam protection now.
@@ -495,7 +498,8 @@ class Register2 extends Register
 	 *
 	 * Set the 'passwordless' option to create an account with no password at
 	 * all, for when the caller has arranged some other way for the member to
-	 * prove who they are and has already checked it.
+	 * prove who they are and has already checked it. Supply verified credentials
+	 * in 'passwordless_credentials'; they are persisted with the member row.
 	 *
 	 * @param array $reg_options An array of registration options
 	 * @param bool $return_errors Whether to return the errors
@@ -513,6 +517,11 @@ class Register2 extends Register
 		 * account nobody can sign in to is not one to create by accident.
 		 */
 		$passwordless = !empty($reg_options['passwordless']);
+		$credentials = $reg_options['passwordless_credentials'] ?? [];
+
+		if ($passwordless && (!\is_array($credentials) || $credentials === [])) {
+			$reg_errors[] = ['lang', 'passwordless_registration_failed'];
+		}
 
 		// Registration from the admin center, let them sweat a little more.
 		if ($reg_options['interface'] == 'admin') {
@@ -815,15 +824,31 @@ class Register2 extends Register
 			$values[$var] = $val;
 		}
 
-		// Register them into the database.
-		$member_id = Db::$db->insert(
-			'',
-			'{db_prefix}members',
-			$column_names,
-			[$values],
-			['id_member'],
-			Db::INSERT_RETURN_MODE_SINGLE,
-		);
+		// Passwordless accounts and their credentials must exist together.
+		// Complete this before hooks, statistics, mail or login cookies.
+		if ($passwordless) {
+			$member_id = Credential::registerMember($column_names, $values, $credentials);
+
+			if ($member_id === null) {
+				unset($_SESSION['authext_pending'], $_SESSION['webauthn_signup']);
+				$message = Lang::getTxt('passwordless_registration_failed', file: 'Errors');
+
+				if ($return_errors) {
+					return [$message];
+				}
+
+				ErrorHandler::fatal($message, false);
+			}
+		} else {
+			$member_id = Db::$db->insert(
+				'',
+				'{db_prefix}members',
+				$column_names,
+				[$values],
+				['id_member'],
+				Db::INSERT_RETURN_MODE_SINGLE,
+			);
+		}
 
 		// Call an optional function as notification of registration.
 		IntegrationHook::call('integrate_post_register', [&$reg_options, &$theme_vars, &$member_id]);
