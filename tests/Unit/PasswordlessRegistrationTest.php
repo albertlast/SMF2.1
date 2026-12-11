@@ -16,12 +16,16 @@ declare(strict_types=1);
 namespace SMF\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
 use SMF\Authentication\Credential;
 use SMF\Db\DatabaseApi as Db;
 use SMF\Db\DatabaseApiInterface;
 
 #[CoversClass(Credential::class)]
+#[RunTestsInSeparateProcesses]
+#[PreserveGlobalState(false)]
 final class PasswordlessRegistrationTest extends TestCase
 {
 	public function testMemberAndCredentialCommitTogether(): void
@@ -71,6 +75,8 @@ final class PasswordlessRegistrationTest extends TestCase
 			},
 		);
 		$db->expects($this->exactly(2))->method('insert')->willReturnOnConsecutiveCalls(42, null);
+		$db->expects($this->once())->method('query')->willReturn(new \stdClass());
+		$db->method('free_result')->willReturn(true);
 		$db->method('fetch_assoc')->willReturn($owner === null ? null : [
 			'id_member' => $owner,
 			'identifier' => 'identity',
