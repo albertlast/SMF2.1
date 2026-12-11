@@ -72,7 +72,7 @@ class Server
 			return false;
 		}
 
-		return self::relyingPartyId() !== '';
+		return self::relyingPartyId() !== '' && str_starts_with(self::origin(), 'https://');
 	}
 
 	/**
@@ -258,13 +258,14 @@ class Server
 			'challenge' => $challenge,
 			'purpose' => $purpose,
 			'created' => time(),
+			'require_uv' => $purpose !== 'login' || self::requiresUserVerification(),
 		];
 
 		return [
 			'challenge' => self::base64UrlEncode($challenge),
 			'rpId' => self::relyingPartyId(),
 			'timeout' => self::CHALLENGE_LIFETIME * 1000,
-			'userVerification' => self::requiresUserVerification() ? 'required' : 'preferred',
+			'userVerification' => ($purpose !== 'login' || self::requiresUserVerification()) ? 'required' : 'preferred',
 			'allowCredentials' => array_map(
 				fn($id) => ['type' => 'public-key', 'id' => $id],
 				$allowed,
@@ -279,11 +280,12 @@ class Server
 	 * @param string $pem The credential's public key.
 	 * @param int $sign_count What the sign count was last time.
 	 * @param string $purpose What this assertion has to have been asked for.
+	 * @param ?string $user_handle The stored raw user handle, when supplied by the caller.
 	 * @throws \SMF\WebAuthn\WebAuthnException If anything is not as it should be.
 	 * @return array What was learned: the new sign count, and whether the
 	 *    authenticator verified who was using it.
 	 */
-	public static function verifyAssertion(array $response, string $pem, int $sign_count, string $purpose = 'login'): array
+	public static function verifyAssertion(array $response, string $pem, int $sign_count, string $purpose = 'login', ?string $user_handle = null): array
 	{
 		$expected = self::takeChallenge('webauthn_login');
 
@@ -297,6 +299,21 @@ class Server
 
 		self::checkClientData($response, 'webauthn.get', $expected['challenge']);
 		self::checkAuthenticatorData($data);
+
+		if ($data->hasAttestedCredentialData()) {
+			throw new WebAuthnException('assertion unexpectedly contains attested credential data');
+		}
+
+		if (($purpose !== 'login' || !empty($expected['require_uv'])) && !$data->userVerified()) {
+			throw new WebAuthnException('assertion requires user verification');
+		}
+
+		// Discoverable sign-in requires a handle; step-up may omit it.
+		if ($user_handle !== null && ($purpose === 'login' || isset($response['userHandle']))) {
+			if ($user_handle === '' || !hash_equals($user_handle, self::decodeField($response, 'userHandle'))) {
+				throw new WebAuthnException('assertion user handle does not match the stored credential');
+			}
+		}
 
 		// The signature covers the authenticator data with the hash of the
 		// client data stuck on the end, and nothing else.
@@ -493,13 +510,13 @@ class Server
 	{
 		$encoded = $response[$field] ?? '';
 
-		if (!\is_string($encoded) || $encoded === '') {
+		if (!\is_string($encoded) || $encoded === '' || \strlen($encoded) > 65536 || !preg_match('~^[A-Za-z0-9_-]+={0,2}$~D', $encoded)) {
 			throw new WebAuthnException('response has no ' . $field);
 		}
 
 		$decoded = self::base64UrlDecode($encoded);
 
-		if ($decoded === '') {
+		if ($decoded === '' || self::base64UrlEncode($decoded) !== rtrim($encoded, '=')) {
 			throw new WebAuthnException($field . ' is not base64url');
 		}
 

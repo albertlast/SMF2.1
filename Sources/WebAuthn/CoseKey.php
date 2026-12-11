@@ -76,13 +76,24 @@ class CoseKey
 			throw new WebAuthnException('public key is not a COSE_Key map');
 		}
 
-		$this->algorithm = (int) ($key[3] ?? 0);
+		if (!\is_int($key[3] ?? null)) {
+			throw new WebAuthnException('invalid COSE algorithm');
+		}
+
+		$this->algorithm = $key[3];
 
 		$this->pem = match ($this->algorithm) {
 			self::ALG_ES256 => self::pemFromEc2($key),
 			self::ALG_RS256 => self::pemFromRsa($key),
 			default => throw new WebAuthnException('unsupported key algorithm ' . $this->algorithm),
 		};
+
+		$public_key = openssl_pkey_get_public($this->pem);
+		$details = $public_key === false ? false : openssl_pkey_get_details($public_key);
+
+		if ($details === false || ($this->algorithm === self::ALG_RS256 && ($details['type'] !== \OPENSSL_KEYTYPE_RSA || $details['bits'] < 2048 || $details['bits'] > 4096)) || ($this->algorithm === self::ALG_ES256 && ($details['type'] !== \OPENSSL_KEYTYPE_EC || ($details['ec']['curve_name'] ?? '') !== 'prime256v1'))) {
+			throw new WebAuthnException('invalid or unsupported public key');
+		}
 	}
 
 	/***********************
@@ -124,14 +135,14 @@ class CoseKey
 	{
 		// Curve 1 is P-256. ES256 is only ever defined over that one, so a key
 		// claiming anything else is not the key it says it is.
-		if ((int) ($key[-1] ?? 0) !== 1) {
+		if (($key[1] ?? null) !== 2 || ($key[-1] ?? null) !== 1) {
 			throw new WebAuthnException('ES256 key is not on the P-256 curve');
 		}
 
-		$x = (string) ($key[-2] ?? '');
-		$y = (string) ($key[-3] ?? '');
+		$x = $key[-2] ?? null;
+		$y = $key[-3] ?? null;
 
-		if (\strlen($x) !== 32 || \strlen($y) !== 32) {
+		if (!\is_string($x) || !\is_string($y) || \strlen($x) !== 32 || \strlen($y) !== 32) {
 			throw new WebAuthnException('ES256 key coordinates are the wrong length');
 		}
 
@@ -156,10 +167,10 @@ class CoseKey
 	 */
 	protected static function pemFromRsa(array $key): string
 	{
-		$modulus = (string) ($key[-1] ?? '');
-		$exponent = (string) ($key[-2] ?? '');
+		$modulus = $key[-1] ?? null;
+		$exponent = $key[-2] ?? null;
 
-		if ($modulus === '' || $exponent === '') {
+		if (($key[1] ?? null) !== 3 || !\is_string($modulus) || !\is_string($exponent) || \strlen($modulus) < 256 || \strlen($modulus) > 512 || $exponent === '' || \strlen($exponent) > 4) {
 			throw new WebAuthnException('RS256 key is missing its modulus or exponent');
 		}
 
