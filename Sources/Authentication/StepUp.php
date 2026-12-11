@@ -112,7 +112,7 @@ class StepUp
 		 * extra grace rather than failing in a way the page cannot explain.
 		 * This has been here since long before any of the rest of it.
 		 */
-		return max(60, $lifetime) + (isset($_GET['xml']) ? 600 : 0);
+		return max(60, $lifetime) + ($purpose !== self::FOR_CREDENTIALS && isset($_GET['xml']) ? 600 : 0);
 	}
 
 	/**
