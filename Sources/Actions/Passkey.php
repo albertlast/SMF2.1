@@ -268,7 +268,7 @@ class Passkey implements ActionInterface
 		$stored = $this->secretData($credential);
 
 		try {
-			$result = Server::verifyAssertion($response, $stored['key'], $stored['sign_count']);
+			$result = Server::verifyAssertion($response, $stored['key'], $stored['sign_count'], 'login', Server::base64UrlDecode($stored['user_handle']));
 		} catch (WebAuthnException $e) {
 			$this->fail('assertion refused: ' . $e->getMessage(), 'passkey_login_failed');
 		}
@@ -287,7 +287,7 @@ class Passkey implements ActionInterface
 			);
 		}
 
-		$stored['sign_count'] = $result['sign_count'];
+		$stored['sign_count'] = max($stored['sign_count'], $result['sign_count']);
 		Credential::setSecretData((int) $credential['id_auth'], Utils::jsonEncode($stored));
 		Credential::touch(Credential::TYPE_WEBAUTHN, 0, $credential['identifier']);
 
@@ -430,7 +430,7 @@ class Passkey implements ActionInterface
 		$stored = $this->secretData($credential);
 
 		try {
-			$result = Server::verifyAssertion($this->credentialResponse(), $stored['key'], $stored['sign_count'], $purpose);
+			$result = Server::verifyAssertion($this->credentialResponse(), $stored['key'], $stored['sign_count'], $purpose, Server::base64UrlDecode($stored['user_handle']));
 		} catch (WebAuthnException $e) {
 			$this->fail('proof refused: ' . $e->getMessage(), 'passkey_reauth_failed');
 		}
@@ -442,7 +442,7 @@ class Passkey implements ActionInterface
 			);
 		}
 
-		$stored['sign_count'] = $result['sign_count'];
+		$stored['sign_count'] = max($stored['sign_count'], $result['sign_count']);
 		Credential::setSecretData((int) $credential['id_auth'], Utils::jsonEncode($stored));
 		Credential::touch(Credential::TYPE_WEBAUTHN, 0, $credential['identifier']);
 

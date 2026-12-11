@@ -38,11 +38,16 @@ class Cbor
 	 *
 	 * @param string $data The encoded bytes.
 	 * @param int $offset Where to start, updated to just past what was read.
+	 * @param int $depth Current nesting depth.
 	 * @throws \SMF\WebAuthn\WebAuthnException If the data cannot be read.
 	 * @return mixed The decoded value.
 	 */
-	public static function decode(string $data, int &$offset = 0): mixed
+	public static function decode(string $data, int &$offset = 0, int $depth = 0): mixed
 	{
+		if ($depth > 32) {
+			throw new WebAuthnException('CBOR nesting limit exceeded');
+		}
+
 		$byte = self::takeByte($data, $offset);
 
 		$major = $byte >> 5;
@@ -65,11 +70,8 @@ class Cbor
 			0 => $value,
 			1 => -1 - $value,
 			2, 3 => self::takeBytes($data, $offset, $value),
-			4 => self::decodeArray($data, $offset, $value),
-			5 => self::decodeMap($data, $offset, $value),
-			// A tag decorates the item that follows it. Nothing here cares what
-			// the decoration means, so read the item and hand that back.
-			6 => self::decode($data, $offset),
+			4 => self::decodeArray($data, $offset, $value, $depth + 1),
+			5 => self::decodeMap($data, $offset, $value, $depth + 1),
 			default => throw new WebAuthnException('unsupported CBOR major type ' . $major),
 		};
 	}
@@ -146,15 +148,20 @@ class Cbor
 	 * @param string $data The encoded bytes.
 	 * @param int $offset Where to start, updated to just past what was read.
 	 * @param int $count How many items to read.
+	 * @param int $depth Current nesting depth.
 	 * @throws \SMF\WebAuthn\WebAuthnException If the items cannot be read.
 	 * @return array The decoded values.
 	 */
-	protected static function decodeArray(string $data, int &$offset, int $count): array
+	protected static function decodeArray(string $data, int &$offset, int $count, int $depth): array
 	{
+		if ($count > \strlen($data) - $offset) {
+			throw new WebAuthnException('CBOR array length exceeds available data');
+		}
+
 		$items = [];
 
 		for ($i = 0; $i < $count; $i++) {
-			$items[] = self::decode($data, $offset);
+			$items[] = self::decode($data, $offset, $depth);
 		}
 
 		return $items;
@@ -166,15 +173,20 @@ class Cbor
 	 * @param string $data The encoded bytes.
 	 * @param int $offset Where to start, updated to just past what was read.
 	 * @param int $count How many pairs to read.
+	 * @param int $depth Current nesting depth.
 	 * @throws \SMF\WebAuthn\WebAuthnException If the pairs cannot be read.
 	 * @return array The decoded map.
 	 */
-	protected static function decodeMap(string $data, int &$offset, int $count): array
+	protected static function decodeMap(string $data, int &$offset, int $count, int $depth): array
 	{
+		if ($count > intdiv(\strlen($data) - $offset, 2)) {
+			throw new WebAuthnException('CBOR map length exceeds available data');
+		}
+
 		$map = [];
 
 		for ($i = 0; $i < $count; $i++) {
-			$key = self::decode($data, $offset);
+			$key = self::decode($data, $offset, $depth);
 
 			// COSE keys are negative integers, which is exactly why this cannot
 			// be handed to something expecting a list.
@@ -182,7 +194,11 @@ class Cbor
 				throw new WebAuthnException('CBOR map key is not an integer or a string');
 			}
 
-			$map[$key] = self::decode($data, $offset);
+			if (array_key_exists($key, $map)) {
+				throw new WebAuthnException('duplicate CBOR map key');
+			}
+
+			$map[$key] = self::decode($data, $offset, $depth);
 		}
 
 		return $map;
@@ -212,7 +228,7 @@ class Cbor
 	 */
 	protected static function takeBytes(string $data, int &$offset, int $length): string
 	{
-		if ($length < 0 || $offset + $length > \strlen($data)) {
+		if ($length < 0 || $offset < 0 || $offset > \strlen($data) || $length > \strlen($data) - $offset) {
 			throw new WebAuthnException('CBOR data ended before it should have');
 		}
 

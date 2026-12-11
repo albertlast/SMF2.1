@@ -44,6 +44,12 @@ class AuthenticatorData
 	 */
 	public const FLAG_ATTESTED_CREDENTIAL_DATA = 0x40;
 
+	public const FLAG_BACKUP_ELIGIBLE = 0x08;
+
+	public const FLAG_BACKUP_STATE = 0x10;
+
+	public const FLAG_EXTENSION_DATA = 0x80;
+
 	/*******************
 	 * Public properties
 	 *******************/
@@ -120,37 +126,53 @@ class AuthenticatorData
 		$this->flags = \ord($data[32]);
 		$this->sign_count = (int) unpack('N', substr($data, 33, 4))[1];
 
-		if (!$this->hasAttestedCredentialData()) {
-			return;
+		if (($this->flags & self::FLAG_BACKUP_STATE) && !($this->flags & self::FLAG_BACKUP_ELIGIBLE)) {
+			throw new WebAuthnException('backup state requires backup eligibility');
 		}
 
-		if (\strlen($data) < 55) {
-			throw new WebAuthnException('authenticator data promises a credential but is too short to hold one');
+		$offset = 37;
+
+		if ($this->hasAttestedCredentialData()) {
+			if (\strlen($data) < 55) {
+				throw new WebAuthnException('authenticator data promises a credential but is too short to hold one');
+			}
+
+			$this->aaguid = substr($data, 37, 16);
+
+			$id_length = (int) unpack('n', substr($data, 53, 2))[1];
+
+			// The specification caps this at 1023, so anything longer is either a
+			// misread or a length we have no business trusting.
+			if ($id_length < 1 || $id_length > 1023 || \strlen($data) < 55 + $id_length) {
+				throw new WebAuthnException('credential ID length of ' . $id_length . ' does not fit the data');
+			}
+
+			$this->credential_id = substr($data, 55, $id_length);
+
+			/*
+			 * The key runs to the end of the data unless extensions follow it, and
+			 * there is no length in front of either. Decoding the key is the only
+			 * way to find out where it stops, so read it and keep the bytes it used.
+			 */
+			$offset = 55 + $id_length;
+			$start = $offset;
+
+			Cbor::decode($data, $offset);
+
+			$this->credential_public_key = substr($data, $start, $offset - $start);
 		}
 
-		$this->aaguid = substr($data, 37, 16);
+		if ($this->flags & self::FLAG_EXTENSION_DATA) {
+			if ($offset >= \strlen($data) || (\ord($data[$offset]) >> 5) !== 5) {
+				throw new WebAuthnException('authenticator extensions are not a CBOR map');
+			}
 
-		$id_length = (int) unpack('n', substr($data, 53, 2))[1];
-
-		// The specification caps this at 1023, so anything longer is either a
-		// misread or a length we have no business trusting.
-		if ($id_length < 1 || $id_length > 1023 || \strlen($data) < 55 + $id_length) {
-			throw new WebAuthnException('credential ID length of ' . $id_length . ' does not fit the data');
+			Cbor::decode($data, $offset);
 		}
 
-		$this->credential_id = substr($data, 55, $id_length);
-
-		/*
-		 * The key runs to the end of the data unless extensions follow it, and
-		 * there is no length in front of either. Decoding the key is the only
-		 * way to find out where it stops, so read it and keep the bytes it used.
-		 */
-		$offset = 55 + $id_length;
-		$start = $offset;
-
-		Cbor::decode($data, $offset);
-
-		$this->credential_public_key = substr($data, $start, $offset - $start);
+		if ($offset !== \strlen($data)) {
+			throw new WebAuthnException('unexpected trailing authenticator data');
+		}
 	}
 
 	/**
