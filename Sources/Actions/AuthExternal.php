@@ -121,19 +121,12 @@ class AuthExternal implements ActionInterface
 	 */
 	public function start(): void
 	{
-		$provider = $this->loadProvider();
-
-		$client = new OidcClient($provider);
-		$begun = $client->beginAuthorization($_SESSION['login_url'] ?? '');
-
-		if ($begun === null) {
-			$this->fail($client->error, 'authext_provider_unavailable');
+		// Signing in and attaching a credential are different operations.
+		if (!User::$me->is_guest) {
+			Utils::redirectexit('action=profile;area=linkedaccounts');
 		}
 
-		// Remember what we sent, so the callback can check what comes back.
-		$_SESSION['authext'] = $begun['state'];
-
-		Utils::redirectexit($begun['url']);
+		$this->beginAuthorization();
 	}
 
 	/**
@@ -226,6 +219,20 @@ class AuthExternal implements ActionInterface
 			$this->finishReauth($provider, $subject, $state);
 		}
 
+		// Linking must have been explicitly initiated by this same member.
+		if (isset($state['link_member'])) {
+			$this->finishLink($provider, $claims, $subject, $state);
+
+			return;
+		}
+
+		// A sign-in begun as a guest cannot turn into credential management.
+		if (!User::$me->is_guest) {
+			$this->fail('member changed during external sign in', 'authext_failed');
+
+			return;
+		}
+
 		/*
 		 * MOD AUTHORS: last chance to decide who this is. Set $id_member to
 		 * take over the decision entirely; leave it alone to let SMF work it
@@ -244,19 +251,6 @@ class AuthExternal implements ActionInterface
 			$this->logIn($id_member, $state['return_to'] ?? '');
 		}
 
-		// A member who is signed in already is attaching this to their account.
-		if (!User::$me->is_guest) {
-			Credential::add(
-				User::$me->id,
-				Credential::TYPE_OIDC,
-				$provider->id,
-				$subject,
-				$provider->title . ' (' . ($claims['email'] ?? $subject) . ')',
-			);
-
-			Utils::redirectexit('action=profile;area=linkedaccounts;linked');
-		}
-
 		// Nobody has claimed this identity, and nobody is signed in.
 		$this->claimOrRegister($provider, $claims, $subject, $state['return_to'] ?? '');
 	}
@@ -270,7 +264,7 @@ class AuthExternal implements ActionInterface
 		User::$me->checkSession('get');
 		User::$me->validateSession(StepUp::FOR_CREDENTIALS);
 
-		$this->start();
+		$this->beginAuthorization(User::$me->id);
 	}
 
 	/**
@@ -332,6 +326,84 @@ class AuthExternal implements ActionInterface
 		if (!empty($_REQUEST['sa']) && isset(self::$subactions[$_REQUEST['sa']])) {
 			$this->subaction = $_REQUEST['sa'];
 		}
+	}
+
+	/**
+	 * Starts an authorization request for either sign-in or explicit linking.
+	 *
+	 * @param int $link_member The member who authorized linking, or zero for sign-in.
+	 */
+	protected function beginAuthorization(int $link_member = 0): void
+	{
+		$provider = $this->loadProvider();
+		$client = new OidcClient($provider);
+		$begun = $client->beginAuthorization($link_member === 0 ? ($_SESSION['login_url'] ?? '') : '');
+
+		if ($begun === null) {
+			$this->fail($client->error, 'authext_provider_unavailable');
+
+			return;
+		}
+
+		if ($link_member !== 0) {
+			$begun['state']['link_member'] = $link_member;
+		}
+
+		$_SESSION['authext'] = $begun['state'];
+
+		Utils::redirectexit($begun['url']);
+	}
+
+	/**
+	 * Checks the authorization to attach a credential at the point of use.
+	 *
+	 * @param array $state The server-side authorization state.
+	 * @param int $id_member The current authenticated member, or zero for a guest.
+	 */
+	protected static function isLinkAuthorized(array $state, int $id_member): bool
+	{
+		return $id_member > 0
+			&& ($state['link_member'] ?? null) === $id_member
+			&& StepUp::isSatisfied(StepUp::FOR_CREDENTIALS);
+	}
+
+	/**
+	 * Completes an explicitly authorized account-linking request.
+	 */
+	protected function finishLink(Provider $provider, array $claims, string $subject, array $state): void
+	{
+		if (User::$me->is_guest || !self::isLinkAuthorized($state, User::$me->id)) {
+			$this->fail('external account linking authorization is missing or expired', 'stepup_required');
+
+			return;
+		}
+
+		$id_member = Credential::findMember(Credential::TYPE_OIDC, $provider->id, $subject);
+
+		if ($id_member !== 0 && $id_member !== User::$me->id) {
+			$this->fail('external identity already belongs to another member', 'authext_failed');
+
+			return;
+		}
+
+		if ($id_member === 0) {
+			Credential::add(
+				User::$me->id,
+				Credential::TYPE_OIDC,
+				$provider->id,
+				$subject,
+				$provider->title . ' (' . ($claims['email'] ?? $subject) . ')',
+			);
+
+			// add() ignores duplicate inserts. Verify ownership before reporting success.
+			if (Credential::findMember(Credential::TYPE_OIDC, $provider->id, $subject) !== User::$me->id) {
+				$this->fail('external identity could not be attached to this member', 'authext_failed');
+
+				return;
+			}
+		}
+
+		Utils::redirectexit('action=profile;area=linkedaccounts;linked');
 	}
 
 	/**
